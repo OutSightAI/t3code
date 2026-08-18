@@ -1,4 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { CodeNode, $isCodeNode } from "@lexical/code";
+import {
+  $convertFromMarkdownString,
+  $convertToMarkdownString,
+  CODE,
+  INLINE_CODE,
+  registerMarkdownShortcuts,
+} from "@lexical/markdown";
 import {
   $createParagraphNode,
   $createTextNode,
@@ -7,10 +15,47 @@ import {
   $isRangeSelection,
   COMMAND_PRIORITY_EDITOR,
   createEditor,
+  KEY_ENTER_COMMAND,
   PASTE_COMMAND,
 } from "lexical";
 
 import { registerComposerInlineTokenPaste } from "./composerInlineTokenPaste";
+
+describe("composer Markdown code", () => {
+  it("turns backticks into editable inline code and a code block", () => {
+    const editor = createEditor({ nodes: [CodeNode] });
+    registerMarkdownShortcuts(editor, [CODE, INLINE_CODE]);
+
+    editor.update(
+      () => {
+        $convertFromMarkdownString("`test`", [CODE, INLINE_CODE], undefined, true);
+      },
+      { discrete: true },
+    );
+
+    editor.getEditorState().read(() => {
+      expect($getRoot().getAllTextNodes()[0]?.hasFormat("code")).toBe(true);
+      expect($convertToMarkdownString([CODE, INLINE_CODE], undefined, true)).toBe("`test`");
+    });
+
+    editor.update(
+      () => {
+        $getRoot().clear();
+        const paragraph = $createParagraphNode();
+        paragraph.append($createTextNode("```"));
+        $getRoot().append(paragraph);
+        paragraph.selectEnd();
+        editor.dispatchCommand(KEY_ENTER_COMMAND, null);
+      },
+      { discrete: true },
+    );
+
+    editor.getEditorState().read(() => {
+      expect($isCodeNode($getRoot().getFirstChild())).toBe(true);
+      expect($convertToMarkdownString([CODE, INLINE_CODE], undefined, true)).toBe("```\n```");
+    });
+  });
+});
 
 class TestClipboardEvent extends Event {
   readonly clipboardData: DataTransfer;
