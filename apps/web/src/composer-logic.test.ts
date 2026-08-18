@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  applyComposerBacktickShortcut,
   clampCollapsedComposerCursor,
   collapseExpandedComposerCursor,
   detectComposerTrigger,
@@ -23,6 +24,26 @@ describe("shouldSubmitComposerOnEnter", () => {
 
   it("inserts a newline for Shift+Enter", () => {
     expect(shouldSubmitComposerOnEnter({ isMobileViewport: false, shiftKey: true })).toBe(false);
+  });
+});
+
+describe("applyComposerBacktickShortcut", () => {
+  it("creates and closes inline code", () => {
+    const opened = applyComposerBacktickShortcut("use ", 4);
+    expect(opened).toEqual({ text: "use ``", cursor: 5 });
+
+    expect(applyComposerBacktickShortcut("use `code`", 9)).toEqual({
+      text: "use `code`",
+      cursor: 10,
+    });
+  });
+
+  it("expands three backticks into a fenced code block", () => {
+    const first = applyComposerBacktickShortcut("", 0);
+    const second = applyComposerBacktickShortcut(first.text, first.cursor);
+    const third = applyComposerBacktickShortcut(second.text, second.cursor);
+
+    expect(third).toEqual({ text: "```\n\n```", cursor: 4 });
   });
 });
 
