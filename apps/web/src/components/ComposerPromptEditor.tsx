@@ -1,9 +1,17 @@
+import { CodeNode, $isCodeNode } from "@lexical/code";
+import {
+  $convertFromMarkdownString,
+  $convertToMarkdownString,
+  CODE,
+  INLINE_CODE,
+} from "@lexical/markdown";
 import { LexicalComposer, type InitialConfigType } from "@lexical/react/LexicalComposer";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable";
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
 import { OnChangePlugin } from "@lexical/react/LexicalOnChangePlugin";
+import { MarkdownShortcutPlugin } from "@lexical/react/LexicalMarkdownShortcutPlugin";
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin";
 import { type ServerProviderSkill } from "@t3tools/contracts";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
@@ -17,7 +25,6 @@ import {
   $isLineBreakNode,
   $isRangeSelection,
   $isTextNode,
-  $createLineBreakNode,
   $createParagraphNode,
   $createTextNode,
   KEY_ARROW_DOWN_COMMAND,
@@ -35,7 +42,6 @@ import {
   $getRoot,
   HISTORY_MERGE_TAG,
   DecoratorNode,
-  type ElementNode,
   type LexicalNode,
   type SerializedLexicalNode,
   type EditorState,
@@ -55,7 +61,6 @@ import {
 } from "react";
 
 import {
-  applyComposerBacktickShortcut,
   clampCollapsedComposerCursor,
   collapseExpandedComposerCursor,
   expandCollapsedComposerCursor,
@@ -99,6 +104,7 @@ const SURROUND_SYMBOLS: [string, string][] = [
 ];
 const SURROUND_SYMBOLS_MAP = new Map<string, string>(SURROUND_SYMBOLS);
 const BACKTICK_SURROUND_CLOSE_SYMBOL = SURROUND_SYMBOLS_MAP.get("`") ?? null;
+const COMPOSER_MARKDOWN_TRANSFORMERS = [CODE, INLINE_CODE];
 
 type SerializedComposerMentionNode = Spread<
   {
@@ -550,10 +556,13 @@ function getComposerNodeExpandedTextLength(node: LexicalNode): number {
     return getComposerInlineTokenExpandedTextLength(node);
   }
   if ($isTextNode(node)) {
-    return node.getTextContentSize();
+    return node.getTextContentSize() + (node.hasFormat("code") ? 2 : 0);
   }
   if ($isLineBreakNode(node)) {
     return 1;
+  }
+  if ($isCodeNode(node)) {
+    return $serializeComposerCodeBlock(node).length;
   }
   if ($isElementNode(node)) {
     return node
@@ -623,11 +632,16 @@ function getExpandedAbsoluteOffsetForPoint(node: LexicalNode, pointOffset: numbe
       if (!sibling) continue;
       offset += getComposerNodeExpandedTextLength(sibling);
     }
+    if ($isCodeNode(nextParent)) {
+      offset += $composerCodeBlockPrefixLength(nextParent);
+    }
     current = nextParent;
   }
 
   if ($isTextNode(node)) {
-    return offset + Math.min(pointOffset, node.getTextContentSize());
+    return (
+      offset + (node.hasFormat("code") ? 1 : 0) + Math.min(pointOffset, node.getTextContentSize())
+    );
   }
   if (isComposerInlineTokenNode(node)) {
     return getExpandedAbsoluteOffsetForInlineTokenPoint(node, offset, pointOffset);
@@ -638,6 +652,9 @@ function getExpandedAbsoluteOffsetForPoint(node: LexicalNode, pointOffset: numbe
   }
 
   if ($isElementNode(node)) {
+    if ($isCodeNode(node)) {
+      offset += $composerCodeBlockPrefixLength(node);
+    }
     const children = node.getChildren();
     const clampedOffset = Math.max(0, Math.min(pointOffset, children.length));
     for (let i = 0; i < clampedOffset; i += 1) {
@@ -801,19 +818,80 @@ function $readExpandedSelectionOffsetFromEditorState(fallback: number): number {
   }
   const anchorNode = selection.anchor.getNode();
   const offset = getExpandedAbsoluteOffsetForPoint(anchorNode, selection.anchor.offset);
-  const expandedLength = $getRoot().getTextContent().length;
+  const expandedLength = $getComposerEditorPrompt().length;
   return Math.max(0, Math.min(offset, expandedLength));
 }
 
-function $appendTextWithLineBreaks(parent: ElementNode, text: string): void {
-  const lines = text.split("\n");
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    if (line.length > 0) {
-      parent.append($createTextNode(line));
+function $serializeComposerCodeBlock(node: CodeNode): string {
+  return CODE.export?.(node, () => node.getTextContent()) ?? node.getTextContent();
+}
+
+function $composerCodeBlockPrefixLength(node: CodeNode): number {
+  const markdown = $serializeComposerCodeBlock(node);
+  const newlineIndex = markdown.indexOf("\n");
+  return newlineIndex < 0 ? 0 : newlineIndex + 1;
+}
+
+function $getComposerEditorPrompt(): string {
+  return $convertToMarkdownString(COMPOSER_MARKDOWN_TRANSFORMERS, undefined, true);
+}
+
+function $hydrateComposerInlineTokens(
+  terminalContexts: ReadonlyArray<TerminalContextDraft>,
+  skillMetadata: ReadonlyMap<string, ComposerSkillMetadata>,
+): void {
+  let terminalContextIndex = 0;
+  for (const textNode of $getRoot().getAllTextNodes()) {
+    if (textNode.hasFormat("code") || $isCodeNode(textNode.getParent())) {
+      continue;
     }
-    if (index < lines.length - 1) {
-      parent.append($createLineBreakNode());
+
+    const segments = splitPromptIntoComposerSegments(
+      textNode.getTextContent(),
+      terminalContexts.slice(terminalContextIndex),
+    );
+    if (segments.length === 1 && segments[0]?.type === "text") {
+      continue;
+    }
+
+    const nodes: LexicalNode[] = [];
+    for (const segment of segments) {
+      if (segment.type === "mention") {
+        nodes.push($createComposerMentionNode(segment.path));
+        continue;
+      }
+      if (segment.type === "skill") {
+        const metadata = skillMetadata.get(segment.name);
+        nodes.push(
+          $createComposerSkillNode(
+            segment.name,
+            metadata?.label ?? formatProviderSkillDisplayName({ name: segment.name }),
+            metadata?.description ?? null,
+          ),
+        );
+        continue;
+      }
+      if (segment.type === "terminal-context") {
+        const context = terminalContexts[terminalContextIndex];
+        terminalContextIndex += 1;
+        if (context) {
+          nodes.push($createComposerTerminalContextNode(context));
+        }
+        continue;
+      }
+      nodes.push($createTextNode(segment.text));
+    }
+
+    const firstNode = nodes.shift();
+    if (!firstNode) {
+      textNode.remove();
+      continue;
+    }
+    textNode.replace(firstNode);
+    let previousNode = firstNode;
+    for (const nextNode of nodes) {
+      previousNode.insertAfter(nextNode);
+      previousNode = nextNode;
     }
   }
 }
@@ -824,35 +902,11 @@ function $setComposerEditorPrompt(
   skillMetadata: ReadonlyMap<string, ComposerSkillMetadata>,
 ): void {
   const root = $getRoot();
-  root.clear();
-  const paragraph = $createParagraphNode();
-  root.append(paragraph);
-
-  const segments = splitPromptIntoComposerSegments(prompt, terminalContexts);
-  for (const segment of segments) {
-    if (segment.type === "mention") {
-      paragraph.append($createComposerMentionNode(segment.path));
-      continue;
-    }
-    if (segment.type === "skill") {
-      const metadata = skillMetadata.get(segment.name);
-      paragraph.append(
-        $createComposerSkillNode(
-          segment.name,
-          metadata?.label ?? formatProviderSkillDisplayName({ name: segment.name }),
-          metadata?.description ?? null,
-        ),
-      );
-      continue;
-    }
-    if (segment.type === "terminal-context") {
-      if (segment.context) {
-        paragraph.append($createComposerTerminalContextNode(segment.context));
-      }
-      continue;
-    }
-    $appendTextWithLineBreaks(paragraph, segment.text);
+  $convertFromMarkdownString(prompt, COMPOSER_MARKDOWN_TRANSFORMERS, root, true);
+  if (root.getChildrenSize() === 0) {
+    root.append($createParagraphNode());
   }
+  $hydrateComposerInlineTokens(terminalContexts, skillMetadata);
 }
 
 function collectTerminalContextIds(node: LexicalNode): string[] {
@@ -923,6 +977,21 @@ function ComposerCommandKeyPlugin(props: {
         return true;
       }
 
+      if (key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const selection = $getSelection();
+        if ($isRangeSelection(selection) && selection.isCollapsed()) {
+          const anchorNode = selection.anchor.getNode();
+          const parent = $isTextNode(anchorNode) ? anchorNode.getParent() : anchorNode;
+          if (
+            $isCodeNode(parent) ||
+            (parent?.getTextContent().match(/^```[\w-]*$/) &&
+              selection.anchor.offset === anchorNode.getTextContentSize())
+          ) {
+            return false;
+          }
+        }
+      }
+
       const handled = props.onCommandKeyDown(key, event);
       if (handled) {
         event.preventDefault();
@@ -976,7 +1045,7 @@ function ComposerInlineTokenArrowPlugin() {
           if (!$isRangeSelection(selection) || !selection.isCollapsed()) return;
           const currentOffset = $readSelectionOffsetFromEditorState(0);
           if (currentOffset <= 0) return;
-          const promptValue = $getRoot().getTextContent();
+          const promptValue = $getComposerEditorPrompt();
           if (!isCollapsedCursorAdjacentToInlineToken(promptValue, currentOffset, "left")) {
             return;
           }
@@ -1003,7 +1072,7 @@ function ComposerInlineTokenArrowPlugin() {
           const currentOffset = $readSelectionOffsetFromEditorState(0);
           const composerLength = $getComposerRootLength();
           if (currentOffset >= composerLength) return;
-          const promptValue = $getRoot().getTextContent();
+          const promptValue = $getComposerEditorPrompt();
           if (!isCollapsedCursorAdjacentToInlineToken(promptValue, currentOffset, "right")) {
             return;
           }
@@ -1296,29 +1365,6 @@ function ComposerSurroundSelectionPlugin(props: {
 
     let handled = false;
     editor.update(() => {
-      if (inputData === "`" && !pendingSurroundSelection) {
-        const selection = $getSelection();
-        if ($isRangeSelection(selection) && selection.isCollapsed()) {
-          const range = getSelectionRangeForExpandedComposerOffsets(selection);
-          if (range) {
-            const shortcut = applyComposerBacktickShortcut(
-              $getRoot().getTextContent(),
-              range.start,
-            );
-            $setComposerEditorPrompt(
-              shortcut.text,
-              terminalContextsRef.current,
-              skillMetadataRef.current,
-            );
-            $setSelectionAtComposerOffset(
-              collapseExpandedComposerCursor(shortcut.text, shortcut.cursor),
-            );
-            handled = true;
-            return;
-          }
-        }
-      }
-
       const selectionSnapshot =
         pendingSurroundSelection ??
         (() => {
@@ -1333,7 +1379,7 @@ function ComposerSurroundSelectionPlugin(props: {
           if (!range || range.start === range.end) {
             return null;
           }
-          const value = $getRoot().getTextContent();
+          const value = $getComposerEditorPrompt();
           if (selectionTouchesMentionBoundary(value, range.start, range.end)) {
             return null;
           }
@@ -1402,7 +1448,7 @@ function ComposerSurroundSelectionPlugin(props: {
           pendingDeadKeySelectionRef.current = null;
           return;
         }
-        const value = $getRoot().getTextContent();
+        const value = $getComposerEditorPrompt();
         if (selectionTouchesMentionBoundary(value, range.start, range.end)) {
           pendingSurroundSelectionRef.current = null;
           pendingDeadKeySelectionRef.current = null;
@@ -1464,7 +1510,7 @@ function ComposerSurroundSelectionPlugin(props: {
               return;
             }
 
-            const currentValue = $getRoot().getTextContent();
+            const currentValue = $getComposerEditorPrompt();
             const backtickCloseSymbol = BACKTICK_SURROUND_CLOSE_SYMBOL;
             if (backtickCloseSymbol === null) {
               pendingDeadKeySelectionRef.current = null;
@@ -1644,15 +1690,18 @@ function ComposerPromptEditorInner({
     (nextCursor: number) => {
       const rootElement = editor.getRootElement();
       if (!rootElement) return;
-      const boundedCursor = clampCollapsedComposerCursor(snapshotRef.current.value, nextCursor);
+      let boundedCursor = clampCollapsedComposerCursor(snapshotRef.current.value, nextCursor);
+      let expandedCursor = snapshotRef.current.expandedCursor;
       rootElement.focus({ preventScroll: true });
       editor.update(() => {
         $setSelectionAtComposerOffset(boundedCursor);
+        boundedCursor = $readSelectionOffsetFromEditorState(boundedCursor);
+        expandedCursor = $readExpandedSelectionOffsetFromEditorState(expandedCursor);
       });
       snapshotRef.current = {
         value: snapshotRef.current.value,
         cursor: boundedCursor,
-        expandedCursor: expandCollapsedComposerCursor(snapshotRef.current.value, boundedCursor),
+        expandedCursor,
         terminalContextIds: snapshotRef.current.terminalContextIds,
       };
       onChangeRef.current(
@@ -1674,7 +1723,7 @@ function ComposerPromptEditorInner({
   } => {
     let snapshot = snapshotRef.current;
     editor.getEditorState().read(() => {
-      const nextValue = $getRoot().getTextContent();
+      const nextValue = $getComposerEditorPrompt();
       const fallbackCursor = clampCollapsedComposerCursor(nextValue, snapshotRef.current.cursor);
       const nextCursor = clampCollapsedComposerCursor(
         nextValue,
@@ -1708,21 +1757,20 @@ function ComposerPromptEditorInner({
       },
       focusAt,
       focusAtEnd: () => {
-        focusAt(
-          collapseExpandedComposerCursor(
-            snapshotRef.current.value,
-            snapshotRef.current.value.length,
-          ),
-        );
+        let composerLength = snapshotRef.current.cursor;
+        editor.getEditorState().read(() => {
+          composerLength = $getComposerRootLength();
+        });
+        focusAt(composerLength);
       },
       readSnapshot,
     }),
-    [focusAt, readSnapshot],
+    [editor, focusAt, readSnapshot],
   );
 
   const handleEditorChange = useCallback((editorState: EditorState) => {
     editorState.read(() => {
-      const nextValue = $getRoot().getTextContent();
+      const nextValue = $getComposerEditorPrompt();
       const fallbackCursor = clampCollapsedComposerCursor(nextValue, snapshotRef.current.cursor);
       const nextCursor = clampCollapsedComposerCursor(
         nextValue,
@@ -1795,6 +1843,7 @@ function ComposerPromptEditorInner({
           ErrorBoundary={LexicalErrorBoundary}
         />
         <OnChangePlugin onChange={handleEditorChange} />
+        <MarkdownShortcutPlugin transformers={COMPOSER_MARKDOWN_TRANSFORMERS} />
         <ComposerCommandKeyPlugin {...(onCommandKeyDown ? { onCommandKeyDown } : {})} />
         <ComposerSurroundSelectionPlugin terminalContexts={terminalContexts} skills={skills} />
         <ComposerHomeEndKeyPlugin />
@@ -1830,7 +1879,13 @@ export function ComposerPromptEditor({
     () => ({
       namespace: "t3tools-composer-editor",
       editable: true,
-      nodes: [ComposerMentionNode, ComposerSkillNode, ComposerTerminalContextNode],
+      nodes: [CodeNode, ComposerMentionNode, ComposerSkillNode, ComposerTerminalContextNode],
+      theme: {
+        code: "my-1 block w-full overflow-x-auto whitespace-pre-wrap rounded-lg bg-[#282c34] px-3 py-2 font-mono text-[0.9em] leading-relaxed text-[#d7dae0]",
+        text: {
+          code: "rounded border border-border bg-muted px-1 py-0.5 font-mono text-[0.9em] text-foreground",
+        },
+      },
       editorState: () => {
         $setComposerEditorPrompt(
           initialValueRef.current,

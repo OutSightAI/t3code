@@ -11,32 +11,6 @@ export interface ComposerTrigger {
   rangeEnd: number;
 }
 
-export function applyComposerBacktickShortcut(
-  text: string,
-  cursorInput: number,
-): { text: string; cursor: number } {
-  const cursor = clampCursor(text, cursorInput);
-  const before = text.slice(0, cursor);
-  const after = text.slice(cursor);
-
-  if (before.endsWith("``") && after.startsWith("`") && /(^|\n)[\t ]*``$/.test(before)) {
-    const fenceStart = cursor - 2;
-    return {
-      text: `${text.slice(0, fenceStart)}\`\`\`\n\n\`\`\`${after.slice(1)}`,
-      cursor: fenceStart + 4,
-    };
-  }
-
-  if (after.startsWith("`")) {
-    if (before.endsWith("`")) {
-      return { text: `${before}\`${after}`, cursor: cursor + 1 };
-    }
-    return { text, cursor: cursor + 1 };
-  }
-
-  return { text: `${before}\`\`${after}`, cursor: cursor + 1 };
-}
-
 export function shouldSubmitComposerOnEnter(input: {
   isMobileViewport: boolean;
   shiftKey: boolean;
