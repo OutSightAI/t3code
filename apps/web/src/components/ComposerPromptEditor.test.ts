@@ -75,7 +75,9 @@ describe("registerComposerInlineTokenPaste", () => {
     "yarn expo install @expo/ui",
     "npm install @jane/foo.js",
     "import '@scope/pkg/sub/path'",
-  ])("leaves scoped package command %s to the plain-text paste fallback", (command) => {
+    "Core subs + @a.belyakov as the first target",
+    "Start a separate thread with @jmsola please",
+  ])("leaves plain @ reference %s to the plain-text paste fallback", (command) => {
     vi.stubGlobal("ClipboardEvent", TestClipboardEvent);
     const editor = createEditor();
     const plainTextFallback = vi.fn((event: ClipboardEvent) => {
