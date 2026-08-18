@@ -55,6 +55,7 @@ import {
 } from "react";
 
 import {
+  applyComposerBacktickShortcut,
   clampCollapsedComposerCursor,
   collapseExpandedComposerCursor,
   expandCollapsedComposerCursor,
@@ -1295,6 +1296,29 @@ function ComposerSurroundSelectionPlugin(props: {
 
     let handled = false;
     editor.update(() => {
+      if (inputData === "`" && !pendingSurroundSelection) {
+        const selection = $getSelection();
+        if ($isRangeSelection(selection) && selection.isCollapsed()) {
+          const range = getSelectionRangeForExpandedComposerOffsets(selection);
+          if (range) {
+            const shortcut = applyComposerBacktickShortcut(
+              $getRoot().getTextContent(),
+              range.start,
+            );
+            $setComposerEditorPrompt(
+              shortcut.text,
+              terminalContextsRef.current,
+              skillMetadataRef.current,
+            );
+            $setSelectionAtComposerOffset(
+              collapseExpandedComposerCursor(shortcut.text, shortcut.cursor),
+            );
+            handled = true;
+            return;
+          }
+        }
+      }
+
       const selectionSnapshot =
         pendingSurroundSelection ??
         (() => {
