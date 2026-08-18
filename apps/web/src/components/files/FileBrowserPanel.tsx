@@ -20,7 +20,7 @@ import { readLocalApi } from "~/localApi";
 import { T3_PIERRE_ICONS } from "~/pierre-icons";
 
 import { createFileTreeDragMentionController } from "./fileTreeDragMention";
-import { useProjectEntriesQuery } from "./projectFilesQueryState";
+import { useLazyProjectEntriesQuery } from "./projectFilesQueryState";
 
 interface FileBrowserPanelProps {
   environmentId: EnvironmentId;
@@ -108,7 +108,7 @@ export default function FileBrowserPanel({
 }: FileBrowserPanelProps) {
   const { resolvedTheme } = useTheme();
   const composerRef = useComposerHandleContext();
-  const entriesQuery = useProjectEntriesQuery(environmentId, cwd);
+  const entriesQuery = useLazyProjectEntriesQuery(environmentId, cwd);
   const entries = entriesQuery.data?.entries ?? [];
   const entryKinds = useMemo(
     () => new Map(entries.map((entry) => [entry.path, entry.kind] as const)),
@@ -221,8 +221,8 @@ export default function FileBrowserPanel({
     dragAndDrop: { canDrop: () => false },
     density: "compact",
     fileTreeSearchMode: "hide-non-matches",
-    flattenEmptyDirectories: true,
-    initialExpansion: 1,
+    flattenEmptyDirectories: false,
+    initialExpansion: "closed",
     icons: T3_PIERRE_ICONS,
     onSelectionChange: (selectedPaths) => {
       // The drag controller's selection cache must track every change,
@@ -259,8 +259,35 @@ export default function FileBrowserPanel({
     if (previousTreePathsRef.current === treePaths) return;
     entryKindsRef.current = entryKinds;
     previousTreePathsRef.current = treePaths;
-    model.resetPaths(treePaths);
-  }, [entryKinds, model, treePaths]);
+    const expandedPaths = entries
+      .filter((entry) => entry.kind === "directory")
+      .map((entry) => `${entry.path}/`)
+      .filter((path) => {
+        const item = model.getItem(path);
+        return item !== null && "isExpanded" in item && item.isExpanded();
+      });
+    model.resetPaths(treePaths, { initialExpandedPaths: expandedPaths });
+  }, [entries, entryKinds, model, treePaths]);
+
+  useEffect(
+    () =>
+      model.subscribe(() => {
+        for (const [path, kind] of entryKindsRef.current) {
+          if (kind !== "directory") continue;
+          const item = model.getItem(`${path}/`);
+          if (item !== null && "isExpanded" in item && item.isExpanded()) {
+            void entriesQuery.loadDirectory(path);
+          }
+        }
+      }),
+    [entriesQuery.loadDirectory, model],
+  );
+
+  useEffect(() => {
+    if (selectedPath && entryKinds.get(selectedPath) !== "file") {
+      void entriesQuery.ensurePathLoaded(selectedPath);
+    }
+  }, [entriesQuery.ensurePathLoaded, entryKinds, selectedPath]);
 
   useEffect(() => {
     if (!selectedPath) {

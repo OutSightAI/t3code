@@ -6,6 +6,7 @@ import {
   clearProjectFileQueryData,
   confirmProjectFileQueryData,
   getOptimisticProjectFileQueryData,
+  projectEntriesFromBrowse,
   resolveProjectFileQueryData,
   setProjectFileQueryData,
 } from "./projectFilesQueryState";
@@ -47,5 +48,19 @@ describe("project files queries", () => {
     expect(
       confirmProjectFileQueryData(environmentId, "/repo", "convex.json", '{"nodeVersion":"22"}'),
     ).toBe(true);
+  });
+
+  it("maps one browsed directory without recursively indexing the workspace", () => {
+    expect(
+      projectEntriesFromBrowse("src", [
+        { name: "components", kind: "directory" },
+        { name: "index.ts", kind: "file" },
+        { name: "legacy-server-directory" },
+      ]),
+    ).toEqual([
+      { path: "src/components", kind: "directory" },
+      { path: "src/index.ts", kind: "file" },
+      { path: "src/legacy-server-directory", kind: "directory" },
+    ]);
   });
 });

@@ -1,17 +1,21 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentId,
+  ProjectEntry,
   ProjectListEntriesResult,
   ProjectReadFileResult,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
-import { useCallback } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { filesystemEnvironment } from "~/state/filesystem";
 import { projectEnvironment } from "~/state/projects";
+import { useEnvironmentQuery } from "~/state/query";
 import { useProjectPathSearch } from "~/state/queries";
+import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 
 const EMPTY_PROJECT_FILE_PATH = "";
@@ -134,6 +138,113 @@ export function useProjectEntriesQuery(
     error: errorMessage(result),
     isPending: result.waiting,
     refresh,
+  };
+}
+
+export function projectEntriesFromBrowse(
+  parentPath: string,
+  entries: ReadonlyArray<{
+    readonly name: string;
+    readonly kind?: "directory" | "file" | undefined;
+  }>,
+): ProjectEntry[] {
+  return entries.map((entry) => ({
+    path: parentPath ? `${parentPath}/${entry.name}` : entry.name,
+    kind: entry.kind ?? "directory",
+  }));
+}
+
+export function useLazyProjectEntriesQuery(environmentId: EnvironmentId, cwd: string) {
+  const scopeKey = `${environmentId}:${cwd}`;
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+  const rootQuery = useEnvironmentQuery(
+    filesystemEnvironment.browse({
+      environmentId,
+      input: { cwd, partialPath: "./", includeFiles: true },
+    }),
+  );
+  const browse = useAtomQueryRunner(filesystemEnvironment.browse, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const [entriesByPath, setEntriesByPath] = useState<ReadonlyMap<string, ProjectEntry>>(new Map());
+  const [directoryError, setDirectoryError] = useState<string | null>(null);
+  const loadedDirectoriesRef = useRef(new Set<string>());
+  const loadingDirectoriesRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    if (rootQuery.data === null) return;
+    loadedDirectoriesRef.current = new Set([""]);
+    loadingDirectoriesRef.current.clear();
+    setDirectoryError(null);
+    setEntriesByPath(
+      new Map(
+        projectEntriesFromBrowse("", rootQuery.data.entries).map((entry) => [entry.path, entry]),
+      ),
+    );
+  }, [rootQuery.data, scopeKey]);
+
+  const loadDirectory = useCallback(
+    async (directoryPath: string): Promise<void> => {
+      const normalizedPath = directoryPath.replace(/^\/+|\/+$/g, "");
+      if (
+        loadedDirectoriesRef.current.has(normalizedPath) ||
+        loadingDirectoriesRef.current.has(normalizedPath)
+      ) {
+        return;
+      }
+      loadingDirectoriesRef.current.add(normalizedPath);
+      const requestedScope = scopeKey;
+      const result = await browse({
+        environmentId,
+        input: {
+          cwd,
+          partialPath: normalizedPath ? `./${normalizedPath}/` : "./",
+          includeFiles: true,
+        },
+      });
+      loadingDirectoriesRef.current.delete(normalizedPath);
+      if (scopeKeyRef.current !== requestedScope) return;
+      if (result._tag === "Failure") {
+        setDirectoryError(errorMessage(result));
+        return;
+      }
+      setDirectoryError(null);
+      loadedDirectoriesRef.current.add(normalizedPath);
+      const children = projectEntriesFromBrowse(normalizedPath, result.value.entries);
+      setEntriesByPath((current) => {
+        const next = new Map(current);
+        for (const entry of children) next.set(entry.path, entry);
+        return next;
+      });
+    },
+    [browse, cwd, environmentId, scopeKey],
+  );
+
+  const ensurePathLoaded = useCallback(
+    async (relativePath: string): Promise<void> => {
+      const segments = relativePath.split("/").filter(Boolean);
+      let parentPath = "";
+      for (const segment of segments.slice(0, -1)) {
+        parentPath = parentPath ? `${parentPath}/${segment}` : segment;
+        await loadDirectory(parentPath);
+      }
+    },
+    [loadDirectory],
+  );
+
+  const entries = useMemo(() => [...entriesByPath.values()], [entriesByPath]);
+  return {
+    data: rootQuery.data === null ? null : { entries, truncated: false },
+    error: rootQuery.error ?? directoryError,
+    isPending: rootQuery.isPending,
+    refresh: rootQuery.refresh,
+    loadDirectory,
+    ensurePathLoaded,
+  } satisfies ProjectQueryState<ProjectListEntriesResult> & {
+    readonly loadDirectory: (directoryPath: string) => Promise<void>;
+    readonly ensurePathLoaded: (relativePath: string) => Promise<void>;
   };
 }
 
